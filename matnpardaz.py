@@ -11,6 +11,7 @@ import glob
 import threading
 import tempfile
 import webbrowser
+import json
 
 pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
 
@@ -18,17 +19,28 @@ pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tessera
 class SezginApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("متنپرداز")
+        self.root.title("متنپرداز نسخه 1.2 ")
         self.root.geometry("980x800")
-
+        try:
+            self.root.iconbitmap("app_icon.ico")
+        except Exception:
+            pass
 
         self.pdf_path = tk.StringVar()
         self.start_page = tk.IntVar(value=1)
         self.end_page = tk.IntVar(value=1)
         self.target_lang = tk.StringVar(value="فارسی")
         self.api_key = tk.StringVar()
+        self.model = tk.StringVar(value="gapgpt-gemma-26b-a4b")
+        self.api_url = tk.StringVar(value="https://api.gapgpt.ir/v1/chat/completions")
+        self.tesseract_path = tk.StringVar(value=pytesseract.pytesseract.tesseract_cmd)
+        self.ocr_language = tk.StringVar(value="فارسی")
         self.split_mode = tk.StringVar(value="double")
-
+        self.processed_pages_dir = tk.StringVar(value=os.path.join("output", "pages_png"))
+        self.ocr_output_path = tk.StringVar(value=os.path.join("output", "ocr_output.txt"))
+        self.translation_output_path = tk.StringVar(value=os.path.join("output", "translation_output.txt"))
+        self.settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "matnpardaz_settings.json")
+        self._load_settings()
 
         self.ocr_texts = []     
         self.page_images = []
@@ -37,10 +49,32 @@ class SezginApp:
         self.worker_thread = None
         self.partial_output_dir = "output"
         os.makedirs(self.partial_output_dir, exist_ok=True)
+        os.makedirs(self.processed_pages_dir.get(), exist_ok=True)
 
         self._build_ui()
 
         self.root.protocol("WM_DELETE_WINDOW", self._confirm_exit)
+    @staticmethod
+    def _bind_paste_robust(entry_widget):
+        def _on_paste(event=None):
+            try:
+                clip = entry_widget.clipboard_get()
+            except tk.TclError:
+                return "break"
+
+            try:
+                try:
+                    entry_widget.delete("sel.first", "sel.last")
+                except tk.TclError:
+                    pass
+                entry_widget.insert("insert", clip)
+            except tk.TclError:
+                pass
+            return "break"
+
+        for seq in ("<Control-v>", "<Control-V>", "<Control-Shift-v>", "<Control-Shift-V>", "<Command-v>", "<Command-V>", "<<Paste>>"):
+            entry_widget.bind(seq, _on_paste, add="+")
+
     def _build_ui(self):
 
         topbar = tk.Frame(self.root, bg="#e0e0e0", pady=4)
@@ -58,9 +92,9 @@ class SezginApp:
                                    state=tk.DISABLED, width=12, bg="#80c080")
         self.btn_save.pack(side=tk.RIGHT, padx=6)
 
-        self.btn_help = tk.Button(topbar, text="راهنما", command=self._show_help,
-                                  width=10, bg="#80c0c0")
-        self.btn_help.pack(side=tk.RIGHT, padx=6)
+        self.btn_settings = tk.Button(topbar, text="تنظیمات", command=self._open_settings,
+                                      width=10, bg="#c0c0e0")
+        self.btn_settings.pack(side=tk.RIGHT, padx=6)
 
         self.lbl_global_status = tk.Label(topbar, text="آماده", fg="#333")
         self.lbl_global_status.pack(side=tk.LEFT, padx=10)
@@ -103,11 +137,6 @@ class SezginApp:
         f3 = tk.LabelFrame(self.root, text="مرحله 3: ترجمه (GapGPT API)", padx=8, pady=8)
         f3.pack(fill=tk.X, padx=10, pady=5)
 
-        row3 = tk.Frame(f3); row3.pack(fill=tk.X)
-        tk.Label(row3, text="زبان مقصد:").pack(side=tk.LEFT)
-        tk.Entry(row3, textvariable=self.target_lang, width=15).pack(side=tk.LEFT, padx=(4, 16))
-        tk.Label(row3, text="API Key:").pack(side=tk.LEFT)
-        tk.Entry(row3, textvariable=self.api_key, width=30, show="*").pack(side=tk.LEFT, padx=(4, 0))
 
         self.btn_translate = tk.Button(f3, text="شروع ترجمه", command=self._start_translate, state=tk.DISABLED)
         self.btn_translate.pack(anchor=tk.W, pady=(6, 0))
@@ -122,30 +151,183 @@ class SezginApp:
         self.output = scrolledtext.ScrolledText(f4, wrap=tk.WORD, font=("Tahoma", 10))
         self.output.pack(fill=tk.BOTH, expand=True)
 
+    def _load_settings(self):
+        """Load persisted preferences from the JSON settings file."""
+        if not os.path.isfile(self.settings_path):
+            return
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as settings_file:
+                settings = json.load(settings_file)
+            variables = {
+                "target_lang": self.target_lang,
+                "api_key": self.api_key,
+                "model": self.model,
+                "api_url": self.api_url,
+                "tesseract_path": self.tesseract_path,
+                "ocr_language": self.ocr_language,
+                "split_mode": self.split_mode,
+                "processed_pages_dir": self.processed_pages_dir,
+                "ocr_output_path": self.ocr_output_path,
+                "translation_output_path": self.translation_output_path,
+            }
+            for name, variable in variables.items():
+                if name in settings and isinstance(settings[name], str):
+                    variable.set(settings[name])
+        except (OSError, json.JSONDecodeError, TypeError) as exc:
+            messagebox.showwarning("تنظیمات", f"خواندن فایل تنظیمات ممکن نشد: {exc}")
+
+    def _save_settings(self):
+        """Persist current preferences as UTF-8 JSON."""
+        settings = {
+            "target_lang": self.target_lang.get(),
+            "api_key": self.api_key.get(),
+            "model": self.model.get(),
+            "api_url": self.api_url.get(),
+            "tesseract_path": self.tesseract_path.get(),
+            "ocr_language": self.ocr_language.get(),
+            "split_mode": self.split_mode.get(),
+            "processed_pages_dir": self.processed_pages_dir.get(),
+            "ocr_output_path": self.ocr_output_path.get(),
+            "translation_output_path": self.translation_output_path.get(),
+        }
+        try:
+            with open(self.settings_path, "w", encoding="utf-8") as settings_file:
+                json.dump(settings, settings_file, ensure_ascii=False, indent=2)
+            os.makedirs(self.processed_pages_dir.get(), exist_ok=True)
+        except (OSError, TypeError) as exc:
+            messagebox.showerror("خطا", f"ذخیره تنظیمات انجام نشد: {exc}")
+
+    def _open_settings(self):
+        window = tk.Toplevel(self.root)
+        window.title("تنظیمات")
+        window.transient(self.root)
+        window.resizable(False, False)
+        window.geometry("620x365")
+
+        notebook = ttk.Notebook(window, height=225)
+        notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(8, 4))
+
+        general = ttk.Frame(notebook, padding=8)
+        ocr = ttk.Frame(notebook, padding=8)
+        ai = ttk.Frame(notebook, padding=8)
+        help_frame = ttk.Frame(notebook, padding=8)
+        notebook.add(general, text="عمومی")
+        notebook.add(ocr, text="OCR")
+        notebook.add(ai, text="هوش مصنوعی")
+        notebook.add(help_frame, text="راهنما")
+
+        ttk.Label(general, text="زبان مقصد ترجمه:").grid(row=0, column=0, sticky=tk.W, pady=3)
+        ttk.Entry(general, textvariable=self.target_lang).grid(row=0, column=1, columnspan=2, sticky=tk.EW, pady=3)
+        ttk.Label(general, text="حالت صفحه:").grid(row=1, column=0, sticky=tk.W, pady=3)
+        mode_frame = ttk.Frame(general)
+        mode_frame.grid(row=1, column=1, columnspan=2, sticky=tk.W, pady=3)
+        ttk.Radiobutton(mode_frame, text="تکی", variable=self.split_mode, value="single").pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Radiobutton(mode_frame, text="دوتایی", variable=self.split_mode, value="double").pack(side=tk.LEFT)
+
+        path_rows = [
+            ("مسیر صفحات پردازش‌شده:", self.processed_pages_dir, self._browse_processed_pages),
+            ("مسیر فایل OCR:", self.ocr_output_path, self._browse_ocr_output),
+            ("مسیر فایل ترجمه:", self.translation_output_path, self._browse_translation_output),
+        ]
+        for row, (label, variable, command) in enumerate(path_rows, start=2):
+            ttk.Label(general, text=label).grid(row=row, column=0, sticky=tk.W, pady=3)
+            ttk.Entry(general, textvariable=variable).grid(row=row, column=1, sticky=tk.EW, pady=3, padx=(4, 4))
+            ttk.Button(general, text="مرور...", command=command).grid(row=row, column=2, pady=3)
+        general.columnconfigure(1, weight=1)
+
+        ttk.Label(ocr, text="مسیر Tesseract:").grid(row=0, column=0, sticky=tk.W, pady=5)
+        ttk.Entry(ocr, textvariable=self.tesseract_path).grid(row=0, column=1, sticky=tk.EW, pady=5)
+        ttk.Button(ocr, text="انتخاب...", command=self._browse_tesseract).grid(row=0, column=2, padx=(6, 0), pady=5)
+        ttk.Label(ocr, text="زبان OCR:").grid(row=1, column=0, sticky=tk.W, pady=5)
+        self.ocr_lang_combo = ttk.Combobox(
+            ocr, textvariable=self.ocr_language,
+            values=["فارسی", "آلمانی", "عربی", "انگلیسی"], state="readonly"
+        )
+        self.ocr_lang_combo.grid(row=1, column=1, columnspan=2, sticky=tk.EW, pady=5)
+        ocr.columnconfigure(1, weight=1)
+
+        ttk.Label(ai, text="API Key:").grid(row=0, column=0, sticky=tk.W, pady=5)
+        settings_api_key_entry = ttk.Entry(ai, textvariable=self.api_key, show="*")
+        settings_api_key_entry.grid(row=0, column=1, sticky=tk.EW, pady=5)
+        self._bind_paste_robust(settings_api_key_entry)
+        ttk.Label(ai, text="مدل:").grid(row=1, column=0, sticky=tk.W, pady=5)
+        self.model_combo = ttk.Combobox(
+            ai, textvariable=self.model,
+            values=[
+                "gapgpt-gemma-26b-a4b",
+                "gapgpt-deepseek-v4.1-flash",
+                "deepseek-v4-pro",
+                "claude-sonnet-5-5",
+                "gpt-6-astra",
+                "gpt-6-luna",
+                "qwen3.6-35b-a3b",
+                "qwen3.8-flash",
+            ], state="readonly"
+        )
+        self.model_combo.grid(row=1, column=1, sticky=tk.EW, pady=5)
+        ttk.Label(ai, text="API URL:").grid(row=2, column=0, sticky=tk.W, pady=5)
+        ttk.Entry(ai, textvariable=self.api_url).grid(row=2, column=1, sticky=tk.EW, pady=5)
+        ai.columnconfigure(1, weight=1)
+
+        help_text = (
+            "این نرم‌افزار توسط مصطفی توحیدی‌فر توسعه یافته است.\n\n"
+            "برای PDFهای دارای دو صفحه در هر تصویر، حالت دوتایی و برای یک صفحه در هر تصویر، حالت تکی را انتخاب کنید.\n\n"
+            "کلید API و مدل را در تب هوش مصنوعی وارد کنید. زبان مقصد ترجمه و مسیرهای ذخیره در تب عمومی قابل تنظیم هستند."
+        )
+        help_box = scrolledtext.ScrolledText(help_frame, wrap=tk.WORD, font=("Tahoma", 9), height=7)
+        help_box.pack(fill=tk.BOTH, expand=True)
+        help_box.insert("1.0", help_text)
+        help_box.config(state=tk.DISABLED)
+
+        btn_frame = ttk.Frame(window)
+        btn_frame.pack(fill=tk.X, padx=10, pady=(2, 8))
+        ttk.Button(btn_frame, text="لغو", command=window.destroy, width=10).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(btn_frame, text="OK", command=lambda: self._save_and_close_settings(window), width=10).pack(side=tk.RIGHT)
+        window.bind("<Return>", lambda _event: self._save_and_close_settings(window))
+        window.bind("<Escape>", lambda _event: window.destroy())
+        window.grab_set()
+        window.focus_set()
+
+    def _save_and_close_settings(self, window):
+        self._save_settings()
+        window.destroy()
+
+    def _browse_tesseract(self):
+        path = filedialog.askopenfilename(
+            title="انتخاب tesseract.exe",
+            filetypes=[("Tesseract", "tesseract.exe"), ("All files", "*.*")]
+        )
+        if path:
+            self.tesseract_path.set(path)
+
+    def _browse_directory(self, variable, title):
+        path = filedialog.askdirectory(title=title, initialdir=variable.get() or os.getcwd())
+        if path:
+            variable.set(path)
+
+    def _browse_output_file(self, variable, title, default_name):
+        initial = variable.get()
+        initial_dir = os.path.dirname(initial) if initial else os.getcwd()
+        path = filedialog.asksaveasfilename(
+            title=title, initialdir=initial_dir, initialfile=os.path.basename(initial) if initial else default_name,
+            defaultextension=".txt", filetypes=[("Text files", "*.txt"), ("All files", "*.*")]
+        )
+        if path:
+            variable.set(path)
+
+    def _browse_processed_pages(self):
+        self._browse_directory(self.processed_pages_dir, "انتخاب مسیر صفحات پردازش‌شده")
+
+    def _browse_ocr_output(self):
+        self._browse_output_file(self.ocr_output_path, "انتخاب مسیر فایل OCR", "ocr_output.txt")
+
+    def _browse_translation_output(self):
+        self._browse_output_file(self.translation_output_path, "انتخاب مسیر فایل ترجمه", "translation_output.txt")
+
     def _browse_pdf(self):
         path = filedialog.askopenfilename(filetypes=[("PDF", "*.pdf")])
         if path:
             self.pdf_path.set(path)
-
-    def _show_help(self):
-        help_text = (
-    "این نرم افزار توسط مصطفی توحیدی فر توسعه یافته است. لطفا اگر استفاده کردید و مفید بود دعای خیر فراموش نشود. "
-    "راهنما: 1.گزینه های تکبرگ و دوبرگ چه هستند؟ اگر صفحات pdf شما دوبرگ چپ و راست در یک تصویر هستند این گزینه را انتخاب کنید، یا  اگر pdf شما یک برگ در یک تصویر است گزینه تکبرگ را انتخاب کنید. "
-    "2.الان در این نسخه (0.001) فقط با مدل GapGPT و GPT-o6 کار می کند. فقط داخل کادر زبان مورد نظرتان را بنویسید، هوش مصنوعی خودش زبان مقصد را تشخیص می دهد. لازم به یادآوری است که باید یک API از GapGPT از نشانی زیر www.gapgpt.ir خریداری کنید. سپاس."
-)
-
-        html = f'<!doctype html><html lang="fa"><meta charset="utf-8"><body dir="rtl" style="margin:0;padding:40px;background:#f9f9f9;font-family:Tahoma,sans-serif;"><div style="max-width:650px;margin:0 auto;padding:30px;background:#fff;border-radius:8px;text-align:justify;line-height:1.8;white-space:pre-line;">{help_text}</div></body></html>'
-
-        try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".html", delete=False) as f:
-                f.write(html)
-                help_path = f.name
-            if os.path.getsize(help_path) == 0:
-                raise OSError("فایل راهنما خالی ایجاد شد.")
-            if not webbrowser.open(__import__("pathlib").Path(help_path).as_uri()):
-                raise RuntimeError("مرورگر نتوانست فایل راهنما را باز کند.")
-        except Exception as e:
-            messagebox.showerror("خطای راهنما", f"باز کردن راهنما ناموفق بود: {e}")
 
     def _set_phase(self, phase):
         """فعال/غیرفعال کردن دکمه‌ها بر اساس مرحله جاری"""
@@ -161,6 +343,16 @@ class SezginApp:
             self.lbl_global_status.config(text=f"در حال اجرا: {phase}")
         else:
             self.lbl_global_status.config(text="آماده")
+
+    def _write_configured_text(self, path, content):
+        """Write generated OCR/translation output to its configured file."""
+        path = path.strip()
+        if not path:
+            return
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as output_file:
+            output_file.write(content)
 
     def _save_partial(self, filename, content):
         path = os.path.join(self.partial_output_dir, filename)
@@ -202,7 +394,7 @@ class SezginApp:
             total_halves = total_pages * (2 if split_mode == "double" else 1)
             self.root.after(0, lambda: self.pb_extract.config(maximum=total_halves, value=0))
 
-            out_dir = os.path.join(self.partial_output_dir, "pages_png")
+            out_dir = self.processed_pages_dir.get().strip() or os.path.join(self.partial_output_dir, "pages_png")
             os.makedirs(out_dir, exist_ok=True)
             counter = 0
 
@@ -299,11 +491,16 @@ class SezginApp:
                 if self.stop_event.is_set():
                     break
                 img = Image.open(f)
-                text = pytesseract.image_to_string(img, lang="deu")
+                pytesseract.pytesseract.tesseract_cmd = self.tesseract_path.get().strip()
+                lang_display = self.ocr_language.get().strip()
+                lang_map = {"فارسی": "fas", "آلمانی": "deu", "عربی": "ara", "انگلیسی": "eng"}
+                lang_code = lang_map.get(lang_display, lang_display)
+                text = pytesseract.image_to_string(img, lang=lang_code)
                 self.ocr_texts.append(text)
                 self.root.after(0, lambda v=i+1: self._update_ocr(v, total))
 
             full = "\n\n--- صفحه بعد ---\n\n".join(self.ocr_texts)
+            self._write_configured_text(self.ocr_output_path.get(), full)
 
             if self.stop_event.is_set():
                 path = self._save_partial("partial_ocr.txt", full)
@@ -347,6 +544,7 @@ class SezginApp:
         full = "\n\n".join(self.ocr_texts)
 
         chunks = [full[i:i+3000] for i in range(0, len(full), 3000)]
+        ocr_lang_name = self.ocr_language.get()
         total = len(chunks)
         self.root.after(0, lambda: self.pb_translate.config(maximum=total, value=0))
         translated = []
@@ -355,28 +553,67 @@ class SezginApp:
                 if self.stop_event.is_set():
                     break
                 try:
+                    api_url = self.api_url.get().strip()
+                    if "gapgpt.app" in api_url.lower():
+                        api_url = "https://api.gapgpt.ir/v1/chat/completions"
+                        self.api_url.set(api_url)
+                    if not api_url:
+                        api_url = "https://api.gapgpt.ir/v1/chat/completions"
+                        self.api_url.set(api_url)
+
                     resp = requests.post(
-                        "https://gapgpt.app/api/v1/chat/completions",
+                        api_url,
                         headers={
                             "Authorization": f"Bearer {api_key}",
                             "Content-Type": "application/json"
                         },
                         json={
-                            "model": "gpt-3.5-turbo",
+                            "model": self.model.get().strip(),
                             "messages": [{
                                 "role": "user",
-                                "content": f"این متن آلمانی را به {self.target_lang.get()} روان و دقیق ترجمه کن:\n\n{chunk}"
+                                "content": f"این متن {ocr_lang_name} را به {self.target_lang.get()} روان و دقیق ترجمه کن:\n\n{chunk}"
                             }]
                         },
                         timeout=120
                     )
-                    data = resp.json()
-                    translated.append(data["choices"][0]["message"]["content"])
+                    try:
+                        resp.raise_for_status()
+                    except requests.HTTPError as exc:
+                        body = (resp.text or "").strip().replace("\n", " ")[:500]
+                        detail = f"; پاسخ سرور: {body}" if body else ""
+                        raise RuntimeError(f"خطای HTTP {resp.status_code}{detail}") from exc
+
+                    try:
+                        data = resp.json()
+                    except (ValueError, json.JSONDecodeError) as exc:
+                        content_type = resp.headers.get("Content-Type", "نامشخص")
+                        preview = (resp.text or "").strip().replace("\n", " ")[:200]
+                        raise RuntimeError(
+                            f"پاسخ API JSON معتبر نیست (Content-Type: {content_type}); "
+                            f"نمونه پاسخ: {preview or 'خالی'}"
+                        ) from exc
+
+                    if not isinstance(data, dict):
+                        raise RuntimeError("ساختار پاسخ API نامعتبر است: بدنه باید یک شیء JSON باشد.")
+                    if data.get("error"):
+                        error = data["error"]
+                        if isinstance(error, dict):
+                            error = error.get("message") or str(error)
+                        raise RuntimeError(f"API خطا برگرداند: {error}")
+                    choices = data.get("choices")
+                    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                        raise RuntimeError("ساختار پاسخ API نامعتبر است: فیلد choices وجود ندارد یا خالی است.")
+                    message = choices[0].get("message")
+                    content = message.get("content") if isinstance(message, dict) else None
+                    if not isinstance(content, str) or not content.strip():
+                        raise RuntimeError("ساختار پاسخ API نامعتبر است: متن choices[0].message.content موجود نیست.")
+                    translated.append(content)
                 except Exception as e:
                     translated.append(f"[خطای ترجمه بخش {i+1}: {e}]")
                 self.root.after(0, lambda v=i+1: self._update_translate(v, total))
 
             result = "\n\n".join(translated)
+            self._write_configured_text(self.translation_output_path.get(), result)
 
             if self.stop_event.is_set():
                 path = self._save_partial("partial_translate.txt", result)
